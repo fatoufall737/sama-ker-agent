@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+# Sama Kër
+mcp_server/catalogue.db
+traces/
