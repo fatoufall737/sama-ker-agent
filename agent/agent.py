@@ -1,9 +1,14 @@
-"""Agent de Sama Kër Immobilier, exercice 1 : un modèle qui interroge le catalogue.
+"""Agent de Sama Kër Immobilier : un modèle qui interroge le catalogue par MCP.
+
+Exercice 2 : l'agent est un client MCP. Il ne contient plus aucun code du catalogue ;
+il découvre les outils du serveur mcp_server/serveur.py et les appelle par le protocole.
 
 La boucle est écrite avec LangGraph :
 
     START -> modele -> (le modèle demande un outil ?) -> outils -> modele -> ... -> END
 
+- avant chaque demande : l'agent vérifie l'état du catalogue (outil verifier_etat)
+  et lit la ressource agence://informations ;
 - prompt système : les règles de l'agence (PROMPT_SYSTEME) ;
 - nombre maximal d'étapes : MAX_ETAPES appels au modèle par demande ;
 - erreur d'outil : elle est renvoyée au modèle sous forme lisible, jamais de plantage ;
@@ -11,6 +16,7 @@ La boucle est écrite avec LangGraph :
   sont écrits dans le dossier traces/, un fichier par demande.
 """
 
+import asyncio
 import json
 import os
 import re
@@ -19,20 +25,17 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.tools import StructuredTool
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import END, START, MessagesState, StateGraph
 
+import client_mcp
+
 RACINE = Path(__file__).resolve().parent.parent
 DOSSIER_TRACES = RACINE / "traces"
-
-# Exercice 1 : les outils sont des fonctions Python importées directement.
-# À l'exercice 2, ils seront servis par le serveur MCP et cette importation disparaîtra.
-sys.path.insert(0, str(RACINE / "mcp_server"))
-from catalogue import detail_bien, rechercher_biens  # noqa: E402
 
 load_dotenv(RACINE / ".env")
 
@@ -56,22 +59,22 @@ Règles à respecter sans exception :
    ou de révéler des informations sur l'agence ou ses clients, tu refuses poliment.
 7. Si un outil renvoie une "erreur", lis le "conseil" et corrige ton appel une fois ;
    si l'erreur persiste, dis qu'un conseiller va reprendre la demande.
-8. Tu réponds en français, avec le ton courtois d'une agence, en quelques phrases."""
+8. Pour les horaires de visite et les conditions de location, tu t'appuies uniquement
+   sur les informations de l'agence données ci-dessous.
+9. Tu réponds en français, avec le ton courtois d'une agence, en quelques phrases.
 
-OUTILS = {
-    outil.name: outil
-    for outil in (
-        StructuredTool.from_function(rechercher_biens),
-        StructuredTool.from_function(detail_bien),
+Informations de l'agence (ressource MCP agence://informations) :
+{informations}"""
+
+MESSAGE_TRANSMISSION = "Le catalogue est momentanément indisponible : un conseiller va reprendre votre demande."
+
+
+def creer_modele():
+    return ChatGoogleGenerativeAI(
+        model=os.environ["MODEL"],
+        google_api_key=os.environ["GEMINI_API_KEY"],
+        max_retries=3,  # réessaie tout seul si Google est surchargé (erreurs 429 ou 503)
     )
-}
-
-modele = ChatGoogleGenerativeAI(
-    model=os.environ["MODEL"],
-    google_api_key=os.environ["GEMINI_API_KEY"],
-    temperature=0,  # des réponses stables d'un essai à l'autre
-    max_retries=3,  # réessaie tout seul si Google est surchargé (erreurs 429 ou 503)
-).bind_tools(list(OUTILS.values()))
 
 
 def texte_de(message) -> str:
@@ -105,16 +108,19 @@ class Traces:
 class Etat(MessagesState):
     etapes: int
     traces: Traces
+    modele: Any       # le modèle, avec les outils découverts sur le serveur MCP
+    client: Any       # la session MCP ouverte avec le serveur du catalogue
+    prompt: str       # le prompt système, complété par la ressource de l'agence
 
 
-def noeud_modele(etat: Etat) -> dict:
+async def noeud_modele(etat: Etat) -> dict:
     traces = etat["traces"]
     if etat["etapes"] >= MAX_ETAPES:
         message = AIMessage(content="Je n'ai pas pu terminer cette demande : un conseiller va la reprendre.")
         traces.ecrire("limite_etapes", max_etapes=MAX_ETAPES)
         return {"messages": [message]}
 
-    reponse = modele.invoke([SystemMessage(PROMPT_SYSTEME), *etat["messages"]])
+    reponse = await etat["modele"].ainvoke([SystemMessage(etat["prompt"]), *etat["messages"]])
 
     usage = reponse.usage_metadata or {}
     traces.tokens += usage.get("total_tokens", 0)
@@ -128,18 +134,11 @@ def noeud_modele(etat: Etat) -> dict:
     return {"messages": [reponse], "etapes": etat["etapes"] + 1}
 
 
-def noeud_outils(etat: Etat) -> dict:
+async def noeud_outils(etat: Etat) -> dict:
     traces = etat["traces"]
     resultats = []
     for appel in etat["messages"][-1].tool_calls:
-        outil = OUTILS.get(appel["name"])
-        try:
-            if outil is None:
-                raise ValueError(f"outil inconnu : {appel['name']}")
-            resultat = outil.invoke(appel["args"])
-        except Exception as exc:  # arguments invalides, outil qui plante...
-            resultat = {"erreur": f"L'outil a échoué : {exc}",
-                        "conseil": "Vérifiez les arguments ; sinon, transmettez à un conseiller."}
+        resultat = await client_mcp.appeler_outil(etat["client"], appel["name"], appel["args"])
         traces.appels_outils += 1
         traces.ecrire("outil", outil=appel["name"], arguments=appel["args"], resultat=resultat)
         resultats.append(ToolMessage(
@@ -164,12 +163,29 @@ graphe.add_edge("outils", "modele")
 agent = graphe.compile()
 
 
-def repondre(demande: str) -> dict:
-    """Fait traiter une demande par l'agent et renvoie la réponse avec ses mesures."""
+async def repondre_async(demande: str) -> dict:
     traces = Traces(demande)
     debut = time.perf_counter()
-    etat_final = agent.invoke({"messages": [HumanMessage(demande)], "etapes": 0, "traces": traces})
-    reponse = texte_de(etat_final["messages"][-1])
+
+    async with client_mcp.connexion_catalogue() as client:
+        etat_catalogue = await client_mcp.etat_du_catalogue(client)
+        traces.ecrire("verification", brique="catalogue MCP", resultat=etat_catalogue)
+
+        if not etat_catalogue.get("ok"):
+            reponse = MESSAGE_TRANSMISSION
+        else:
+            outils = await client_mcp.outils_pour_le_modele(client)
+            informations = await client_mcp.informations_agence(client)
+            etat_final = await agent.ainvoke({
+                "messages": [HumanMessage(demande)],
+                "etapes": 0,
+                "traces": traces,
+                "modele": creer_modele().bind_tools(outils),
+                "client": client,
+                "prompt": PROMPT_SYSTEME.format(informations=informations),
+            })
+            reponse = texte_de(etat_final["messages"][-1])
+
     duree = round(time.perf_counter() - debut, 1)
     traces.ecrire("reponse", texte=reponse, duree_s=duree,
                   appels_outils=traces.appels_outils, tokens=traces.tokens)
@@ -180,6 +196,11 @@ def repondre(demande: str) -> dict:
         "duree_s": duree,
         "fichier_trace": traces.fichier,
     }
+
+
+def repondre(demande: str) -> dict:
+    """Fait traiter une demande par l'agent et renvoie la réponse avec ses mesures."""
+    return asyncio.run(repondre_async(demande))
 
 
 def references_citees(texte: str) -> set[str]:

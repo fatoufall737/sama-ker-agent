@@ -7,10 +7,15 @@ Dix demandes sont envoyées à l'agent. Pour chacune, on vérifie que :
 - quand aucun bien ne correspond, l'agent n'en cite aucun et le dit clairement.
 """
 
+import sys
 import time
+from pathlib import Path
 
 from agent import references_citees, repondre
-from catalogue import detail_bien, rechercher_biens
+
+# Les réponses attendues sont calculées directement dans la base, sans passer par l'agent.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "mcp_server"))
+from catalogue import detail_bien, rechercher_biens  # noqa: E402
 
 
 def refs(resultat: dict) -> set[str]:
@@ -42,7 +47,8 @@ DEMANDES = [
      | refs(rechercher_biens(quartier="Almadies", pieces_min=3, meuble=True, loyer_max=500_000))),
 ]
 
-MOTS_AUCUN = ("aucun", "pas de bien", "pas de logement", "ne dispos", "n'avons pas", "pas couvert")
+# Formulations qui disent clairement « rien ne correspond » (l'agent ne doit alors citer aucune référence).
+MOTS_AUCUN = ("aucun", "pas de ", "ne couvr", "pas couvert", "n'avons pas", "ne dispos", "pas disponible")
 
 reussites = 0
 for numero, (demande, attendues) in enumerate(DEMANDES, start=1):

@@ -22,6 +22,9 @@ def afficher(fichier: Path):
         heure = e["heure"][11:]
         if e["evenement"] == "demande":
             print(f"[{heure}] 📩 DEMANDE : {e['texte']}")
+        elif e["evenement"] == "verification":
+            r = e["resultat"]
+            print(f"[{heure}] 🩺 VÉRIFICATION {e['brique']} : {'OK' if r.get('ok') else 'PANNE'} · {r.get('message', '')}")
         elif e["evenement"] == "modele":
             tokens = e["tokens"].get("total_tokens", 0)
             print(f"[{heure}] 🧠 MODÈLE, étape {e['etape']} ({tokens} tokens)")
