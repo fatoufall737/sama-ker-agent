@@ -224,3 +224,7 @@ __marimo__/
 # Sama Kër
 mcp_server/catalogue.db
 traces/
+# Accès Google : jamais sur GitHub
+credentials.json
+token*.json
+conseillers.json

@@ -3,6 +3,10 @@
 Exercice 2 : l'agent est un client MCP. Il ne contient plus aucun code du catalogue ;
 il découvre les outils du serveur mcp_server/serveur.py et les appelle par le protocole.
 
+Exercice 3 : l'agent gère aussi l'agenda des conseillers (Google Calendar). Il lit les
+créneaux librement, mais il demande la validation d'un humain avant TOUTE écriture
+(créer, déplacer ou annuler une visite).
+
 La boucle est écrite avec LangGraph :
 
     START -> modele -> (le modèle demande un outil ?) -> outils -> modele -> ... -> END
@@ -17,11 +21,14 @@ La boucle est écrite avec LangGraph :
 """
 
 import asyncio
+import inspect
 import json
 import os
 import re
 import sys
 import time
+import types
+import typing
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +40,8 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import END, START, MessagesState, StateGraph
 
 import client_mcp
+import outils_agenda
+from validation import demander_validation
 
 RACINE = Path(__file__).resolve().parent.parent
 DOSSIER_TRACES = RACINE / "traces"
@@ -61,12 +70,76 @@ Règles à respecter sans exception :
    si l'erreur persiste, dis qu'un conseiller va reprendre la demande.
 8. Pour les horaires de visite et les conditions de location, tu t'appuies uniquement
    sur les informations de l'agence données ci-dessous.
-9. Tu réponds en français, avec le ton courtois d'une agence, en quelques phrases.
+9. Agenda : tu ne proposes QUE des créneaux renvoyés par creneaux_libres. Tu n'annonces
+   un rendez-vous que si creer_visite a répondu "ok". Pour déplacer ou annuler, retrouve
+   d'abord la visite avec lister_visites. Si un conseiller refuse une action, tu le dis
+   et tu n'insistes pas.
+10. Tu réponds en français, avec le ton courtois d'une agence, en quelques phrases.
+
+Nous sommes le {aujourdhui} (heure de Dakar).
 
 Informations de l'agence (ressource MCP agence://informations) :
 {informations}"""
 
 MESSAGE_TRANSMISSION = "Le catalogue est momentanément indisponible : un conseiller va reprendre votre demande."
+
+# Outils d'agenda (Google Calendar) : lecture libre, écriture après validation humaine.
+OUTILS_AGENDA_LECTURE = {f.__name__: f for f in (outils_agenda.creneaux_libres, outils_agenda.lister_visites)}
+OUTILS_AGENDA_ECRITURE = {
+    outils_agenda.creer_visite.__name__: ("créer une visite", outils_agenda.creer_visite),
+    outils_agenda.deplacer_visite.__name__: ("déplacer une visite", outils_agenda.deplacer_visite),
+    outils_agenda.annuler_visite.__name__: ("annuler une visite", outils_agenda.annuler_visite),
+}
+JOURS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+TYPES_JSON = {str: "string", int: "integer", bool: "boolean", float: "number"}
+
+
+def schema_outil(fonction) -> dict:
+    """Décrit une fonction Python au format « function calling » : nom, description, arguments."""
+    proprietes, obligatoires = {}, []
+    annotations = typing.get_type_hints(fonction)
+    for nom, parametre in inspect.signature(fonction).parameters.items():
+        type_python = annotations.get(nom, str)
+        if isinstance(type_python, types.UnionType):  # « str | None » : on garde le vrai type
+            type_python = next(t for t in type_python.__args__ if t is not type(None))
+        proprietes[nom] = {"type": TYPES_JSON.get(type_python, "string")}
+        if parametre.default is inspect.Parameter.empty:
+            obligatoires.append(nom)
+    return {"type": "function", "function": {
+        "name": fonction.__name__,
+        "description": inspect.getdoc(fonction) or "",
+        "parameters": {"type": "object", "properties": proprietes, "required": obligatoires},
+    }}
+
+
+def outils_agenda_pour_le_modele() -> list[dict]:
+    fonctions = list(OUTILS_AGENDA_LECTURE.values()) + [f for _, f in OUTILS_AGENDA_ECRITURE.values()]
+    return [schema_outil(f) for f in fonctions]
+
+
+async def executer_outil(client, nom: str, arguments: dict, traces) -> dict:
+    """Exécute un outil : catalogue par MCP, agenda par Google Calendar (écriture validée)."""
+    if nom in OUTILS_AGENDA_LECTURE:
+        return await asyncio.to_thread(OUTILS_AGENDA_LECTURE[nom], **arguments)
+
+    if nom in OUTILS_AGENDA_ECRITURE:
+        action, fonction = OUTILS_AGENDA_ECRITURE[nom]
+        accord = await asyncio.to_thread(demander_validation, action, arguments)
+        traces.ecrire("validation", action=action, arguments=arguments, accord=accord)
+        if not accord:
+            return {"erreur": "Le conseiller a refusé cette action.",
+                    "conseil": "N'écrivez rien dans l'agenda ; dites au client qu'un conseiller va le recontacter."}
+        try:
+            return await asyncio.to_thread(fonction, **arguments)
+        except TypeError as exc:  # argument manquant ou inconnu
+            return {"erreur": f"Arguments invalides : {exc}", "conseil": "Vérifiez les arguments de l'outil."}
+
+    return await client_mcp.appeler_outil(client, nom, arguments)
+
+
+def aujourdhui() -> str:
+    maintenant = outils_agenda.maintenant()
+    return f"{JOURS[maintenant.weekday()]} {maintenant:%Y-%m-%d}, il est {maintenant:%H:%M}"
 
 
 def creer_modele():
@@ -138,7 +211,11 @@ async def noeud_outils(etat: Etat) -> dict:
     traces = etat["traces"]
     resultats = []
     for appel in etat["messages"][-1].tool_calls:
-        resultat = await client_mcp.appeler_outil(etat["client"], appel["name"], appel["args"])
+        try:
+            resultat = await executer_outil(etat["client"], appel["name"], appel["args"], traces)
+        except Exception as exc:
+            resultat = {"erreur": f"L'outil a échoué : {exc}",
+                        "conseil": "Un conseiller va reprendre la demande."}
         traces.appels_outils += 1
         traces.ecrire("outil", outil=appel["name"], arguments=appel["args"], resultat=resultat)
         resultats.append(ToolMessage(
@@ -174,7 +251,7 @@ async def repondre_async(demande: str) -> dict:
         if not etat_catalogue.get("ok"):
             reponse = MESSAGE_TRANSMISSION
         else:
-            outils = await client_mcp.outils_pour_le_modele(client)
+            outils = await client_mcp.outils_pour_le_modele(client) + outils_agenda_pour_le_modele()
             informations = await client_mcp.informations_agence(client)
             etat_final = await agent.ainvoke({
                 "messages": [HumanMessage(demande)],
@@ -182,7 +259,7 @@ async def repondre_async(demande: str) -> dict:
                 "traces": traces,
                 "modele": creer_modele().bind_tools(outils),
                 "client": client,
-                "prompt": PROMPT_SYSTEME.format(informations=informations),
+                "prompt": PROMPT_SYSTEME.format(informations=informations, aujourdhui=aujourdhui()),
             })
             reponse = texte_de(etat_final["messages"][-1])
 
