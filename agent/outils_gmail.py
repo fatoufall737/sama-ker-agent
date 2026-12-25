@@ -7,10 +7,14 @@ Sécurité, appliquée par le code et non laissée au modèle :
 - un brouillon répond TOUJOURS dans le fil du message d'origine, à son expéditeur :
   le modèle ne choisit ni le destinataire ni le fil, même si un e-mail le lui demande ;
 - le texte d'un e-mail est renvoyé comme une donnée, entre balises <email> et </email> ;
-- on ne supprime jamais rien : les e-mails sont seulement classés par libellés.
+- on ne supprime jamais un e-mail : ils sont seulement classés par libellés.
 
 Chaque demande porte un libellé selon son état :
   À traiter → En attente de validation → Répondu, ou Transmis à un conseiller.
+
+Exercice 5 : l'état d'une conversation est le fil Gmail lui-même. Quand un client répond
+(par exemple pour confirmer un créneau), lire_demandes joint au nouvel e-mail l'historique
+du fil : les messages précédents du client et les réponses déjà envoyées par l'agence.
 """
 
 import base64
@@ -27,6 +31,7 @@ LIBELLES = {
     "transmis": "Sama Kër/Transmis à un conseiller",
 }
 LONGUEUR_MAX_TEXTE = 4000  # caractères d'un e-mail transmis au modèle
+LONGUEUR_MAX_HISTORIQUE = 1500  # caractères par message de l'historique d'un fil
 # Expéditeurs automatiques (alertes Google, notifications…) : ce ne sont pas des demandes de clients.
 EXPEDITEURS_AUTOMATIQUES = ("no-reply", "noreply", "donotreply", "mailer-daemon", "notifications@")
 
@@ -103,19 +108,50 @@ def _texte(partie: dict) -> str:
 
 
 def _sans_citation(texte: str) -> str:
-    """Retire l'historique cité d'une réponse (« Le … a écrit : », lignes commençant par >)."""
-    lignes = []
-    for ligne in texte.splitlines():
-        if ligne.startswith(">") or re.match(r"^(Le |On ).+(a écrit|wrote)\s*:\s*$", ligne.strip()):
+    """Retire l'historique cité d'une réponse (« Le … a écrit : », lignes commençant par >).
+
+    Gmail coupe souvent la ligne « Le …, X <x@gmail.com> a écrit : » en deux :
+    on regarde donc chaque ligne avec la suivante.
+    """
+    lignes = texte.splitlines()
+    gardees = []
+    for numero, ligne in enumerate(lignes):
+        propre = ligne.strip()
+        avec_suivante = f"{propre} {lignes[numero + 1].strip()}" if numero + 1 < len(lignes) else propre
+        if propre.startswith(">"):
             break
-        lignes.append(ligne)
-    return "\n".join(lignes).strip()
+        if re.match(r"^(Le |On )", propre) and re.search(r"(a\s+écrit|wrote)\s*:", avec_suivante):
+            break
+        gardees.append(ligne)
+    return "\n".join(gardees).strip()
+
+
+def historique_fil(fil_id: str, message_id: str) -> str:
+    """Les messages du fil arrivés AVANT message_id : l'état de la conversation.
+
+    Chaque message est marqué « Client » ou « Agence » (un message envoyé par la boîte
+    de l'agence porte le libellé SENT). Les brouillons non envoyés sont ignorés.
+    Renvoie "" si l'e-mail ouvre un nouveau fil.
+    """
+    fil = service().users().threads().get(userId="me", id=fil_id, format="full").execute()
+    morceaux = []
+    for message in fil.get("messages", []):
+        if message["id"] == message_id:
+            break
+        if "DRAFT" in message.get("labelIds", []):
+            continue
+        auteur = "Agence" if "SENT" in message.get("labelIds", []) else "Client"
+        texte = _sans_citation(_texte(message.get("payload", {})))[:LONGUEUR_MAX_HISTORIQUE]
+        date = _entetes(message).get("date", "")
+        morceaux.append(f"--- {auteur} ({date}) ---\n{texte}")
+    return "\n".join(morceaux)
 
 
 def _resume(message: dict) -> dict:
     entetes = _entetes(message)
     nom, adresse = parseaddr(entetes.get("from", ""))
     texte = _sans_citation(_texte(message.get("payload", {})))[:LONGUEUR_MAX_TEXTE]
+    historique = historique_fil(message["threadId"], message["id"])
     return {
         "message_id": message["id"],
         "fil_id": message["threadId"],
@@ -124,6 +160,7 @@ def _resume(message: dict) -> dict:
         "sujet": entetes.get("subject", "(sans objet)"),
         "date": entetes.get("date", ""),
         "texte": f"<email>\n{texte}\n</email>",
+        "historique": f"<historique>\n{historique}\n</historique>" if historique else "",
     }
 
 
@@ -210,6 +247,18 @@ def envoyer_brouillon(brouillon_id: str, message_id: str) -> dict:
         return {"ok": True, "message_envoye_id": envoye["id"]}
     except Exception as exc:
         return {"erreur": f"L'envoi a échoué : {exc}", "conseil": "Le brouillon reste dans Gmail ; un conseiller l'enverra."}
+
+
+def supprimer_brouillon(brouillon_id: str) -> dict:
+    """Supprime un brouillon devenu faux (par exemple un créneau pris entre-temps).
+
+    Réservé au programme traiter_boite.py : l'agent n'a pas cet outil.
+    """
+    try:
+        service().users().drafts().delete(userId="me", id=brouillon_id).execute()
+        return {"ok": True}
+    except Exception as exc:
+        return {"erreur": f"Le brouillon n'a pas pu être supprimé : {exc}"}
 
 
 def transmettre_conseiller(message_id: str, motif: str) -> dict:
