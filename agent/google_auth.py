@@ -1,10 +1,15 @@
 """Connexion OAuth aux services Google du compte de test de l'agence.
 
 - credentials.json : identifiants du client OAuth (téléchargés sur Google Cloud), jamais sur GitHub ;
-- token_agenda.json : jeton d'accès à l'agenda, créé à la première autorisation, jamais sur GitHub.
+- token_agenda.json : jeton d'accès à l'agenda, créé à la première autorisation, jamais sur GitHub ;
+- token_gmail.json : jeton d'accès à la boîte mail, créé à la première autorisation, jamais sur GitHub.
 
-Portée minimale : calendar.app.created. L'agent ne peut gérer QUE les agendas
-qu'il a créés lui-même (ceux des trois conseillers), et aucun autre agenda du compte.
+Portées minimales, une par service et un jeton par service :
+- agenda : calendar.app.created. L'agent ne peut gérer QUE les agendas qu'il a créés
+  lui-même (ceux des trois conseillers), et aucun autre agenda du compte ;
+- Gmail : gmail.modify. C'est la plus petite portée qui permet à la fois de lire les e-mails,
+  de poser des libellés, de créer des brouillons et de les envoyer ; elle interdit la
+  suppression définitive. L'envoi reste soumis à la validation d'un humain dans le code.
 """
 
 from pathlib import Path
@@ -21,6 +26,9 @@ FICHIER_CLIENT = RACINE / "credentials.json"
 
 PORTEES_AGENDA = ["https://www.googleapis.com/auth/calendar.app.created"]
 JETON_AGENDA = RACINE / "token_agenda.json"
+
+PORTEES_GMAIL = ["https://www.googleapis.com/auth/gmail.modify"]
+JETON_GMAIL = RACINE / "token_gmail.json"
 
 
 def identifiants(portees: list[str], fichier_jeton: Path) -> Credentials:
@@ -61,3 +69,10 @@ def service_agenda():
     connexion = AuthorizedHttp(identifiants(PORTEES_AGENDA, JETON_AGENDA),
                                http=httplib2.Http(timeout=DELAI_MAX))
     return build("calendar", "v3", http=connexion, cache_discovery=False)
+
+
+def service_gmail():
+    """Client de l'API Gmail, avec la portée minimale et un délai maximal."""
+    connexion = AuthorizedHttp(identifiants(PORTEES_GMAIL, JETON_GMAIL),
+                               http=httplib2.Http(timeout=DELAI_MAX))
+    return build("gmail", "v1", http=connexion, cache_discovery=False)
