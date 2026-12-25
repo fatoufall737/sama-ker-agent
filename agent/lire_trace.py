@@ -42,6 +42,8 @@ def afficher(fichier: Path):
                 resume = en_ligne(r)
             print(f"[{heure}] 🔧 OUTIL {e['outil']}{en_ligne(e['arguments'])}")
             print(f"           résultat : {resume}")
+        elif e["evenement"] == "validation":
+            print(f"[{heure}] ✋ VALIDATION « {e['action']} » : {'ACCEPTÉE' if e['accord'] else 'REFUSÉE'} par le conseiller")
         elif e["evenement"] == "limite_etapes":
             print(f"[{heure}] ⛔ LIMITE de {e['max_etapes']} étapes atteinte")
         elif e["evenement"] == "reponse":
