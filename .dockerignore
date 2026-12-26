@@ -1,0 +1,9 @@
+.venv/
+.git/
+.env
+credentials.json
+token*.json
+conseillers.json
+traces/
+**/__pycache__/
+mcp_server/catalogue.db

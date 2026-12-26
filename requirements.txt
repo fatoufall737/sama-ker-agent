@@ -5,3 +5,5 @@ mcp>=2.3,<3
 google-api-python-client
 google-auth-oauthlib
 tzdata
+fastapi
+uvicorn
