@@ -16,6 +16,8 @@ confirme un créneau, l'agent PRÉPARE la visite (preparer_visite vérifie que l
 encore libre, sans rien écrire) et rédige la confirmation. traiter_boite.py demande alors
 une seule validation au conseiller, puis inscrit la visite et envoie la confirmation.
 
+Exercice 6 : une règle de rédaction a été ajoutée après l'évaluation (CORRECTIF_EVALUATION).
+
 La boucle est écrite avec LangGraph :
 
     START -> modele -> (le modèle demande un outil ?) -> outils -> modele -> ... -> END
@@ -130,6 +132,17 @@ C. Demande hors périmètre : réclamation, négociation de loyer, litige, quest
 Tu n'envoies jamais rien toi-même : un conseiller relira ton brouillon avant tout envoi.
 Termine par une phrase qui résume ce que tu as fait.
 """
+
+# Correctif issu de l'évaluation (exercice 6, échec E10) : quand le créneau confirmé n'était
+# plus libre, le brouillon proposait 4 créneaux sans rappeler de quel bien il s'agissait.
+# La règle est gardée à part pour que evaluation/evaluer.py --comparer rejoue l'avant et l'après.
+CORRECTIF_EVALUATION = """
+Règle de rédaction : tout brouillon qui propose des créneaux rappelle le bien concerné
+(référence SK-xxx, quartier et loyer), y compris quand il remplace un créneau devenu
+indisponible, et propose trois créneaux au plus.
+"""
+CONSIGNES_EMAIL_SANS_CORRECTIF = CONSIGNES_EMAIL
+CONSIGNES_EMAIL = CONSIGNES_EMAIL_SANS_CORRECTIF + CORRECTIF_EVALUATION
 
 MESSAGE_TRANSMISSION = "Le catalogue est momentanément indisponible : un conseiller va reprendre votre demande."
 
